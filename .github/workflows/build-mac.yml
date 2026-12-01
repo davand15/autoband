@@ -1,0 +1,39 @@
+name: Build macOS (Intel, Mojave+)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  mac:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: |
+          cmake -B build -G Xcode \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=10.13 \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64
+
+      - name: Build
+        run: cmake --build build --config Release -- -quiet
+
+      - name: Check minimum macOS of the binary
+        run: |
+          BIN=build/AutoBand_artefacts/Release/Standalone/AutoBand.app/Contents/MacOS/AutoBand
+          file "$BIN"
+          otool -l "$BIN" | grep -A4 -E "LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX"
+
+      - name: Package
+        run: |
+          cd build/AutoBand_artefacts/Release
+          codesign --force --deep -s - Standalone/AutoBand.app || true
+          ditto -c -k --keepParent Standalone/AutoBand.app ../../../AutoBand-mac-app.zip
+          ditto -c -k --keepParent AU/AutoBand.component ../../../AutoBand-mac-AU.zip
+          ditto -c -k --keepParent VST3/AutoBand.vst3 ../../../AutoBand-mac-VST3.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoBand-mac
+          path: AutoBand-mac-*.zip

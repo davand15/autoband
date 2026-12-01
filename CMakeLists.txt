@@ -40,11 +40,14 @@ juce_add_plugin(AutoBand
 
 target_sources(AutoBand PRIVATE
     Source/BandEngine.cpp
+    Source/Sampler.cpp
+    Source/SoundLibrary.cpp
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp)
 
 target_compile_definitions(AutoBand PUBLIC
     JUCE_WEB_BROWSER=0
+    JUCE_USE_FLAC=1
     JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0)
 

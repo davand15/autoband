@@ -103,6 +103,8 @@ void BandEngine::prepare (double s, uint32_t seed)
     kick.prepare (s); snare.prepare (s); hat.prepare (s); ride.prepare (s); crash.prepare (s);
     bass.prepare (s); keys.prepare (s);
     chromaAn.prepare (s);
+    for (int k = 0; k < NumSlots; ++k) samplers[k].prepare (s, seed + 101u * (uint32_t) k);
+    tmpR.assign (8192, 0.0f);
     cFastA = smoothCoef (0.001f, s);
     cFastR = expCoef (0.03f, s);
     cSlow  = smoothCoef (0.25f, s);
@@ -145,6 +147,7 @@ void BandEngine::stop()
 {
     playing = false; ui.playing = false;
     bass.allOff(); keys.allOff();
+    for (auto& smp : samplers) smp.allNotesOff();
     numOffs = 0; numEv = 0;
     pendingAllOff = true;
     ui.chord = -1; ui.nextChord = -1; ui.announce = None;
@@ -189,11 +192,39 @@ void BandEngine::process (float* L, float* R, const float* in, int n)
 
         const float drums = kick.process() * 0.85f + snare.process() * 0.5f + hat.process() * 0.22f
                           + ride.process() * 0.16f + crash.process() * 0.18f;
-        float s = drums + bass.process() * 0.55f + keys.process() * 0.13f;
-        s = std::tanh (s * 0.9f);
+        const float s = drums + bass.process() * 0.55f + keys.process() * 0.13f;
         L[i] = s;
         if (R != nullptr && R != L) R[i] = s;
     }
+
+    // campioni (stereo), poi un limitatore morbido che non tocca i livelli normali
+    float* Rw = (R != nullptr && R != L) ? R : nullptr;
+    if (Rw == nullptr)
+    {
+        if ((int) tmpR.size() < n) tmpR.resize ((size_t) n);
+        std::copy (L, L + n, tmpR.begin());
+        Rw = tmpR.data();
+    }
+    for (auto& smp : samplers) smp.process (L, Rw, n);
+
+    float peak = 0.0f;
+    auto soft = [] (float x)
+    {
+        const float a = std::fabs (x);
+        if (a <= 0.7f) return x;
+        const float y = 0.7f + 0.3f * std::tanh ((a - 0.7f) / 0.3f);
+        return x < 0 ? -y : y;
+    };
+    for (int i = 0; i < n; ++i)
+    {
+        if (Rw == tmpR.data()) L[i] = 0.5f * (L[i] + Rw[i]);
+        L[i] = soft (L[i]);
+        peak = std::max (peak, std::fabs (L[i]));
+        if (R != nullptr && R != L) { R[i] = soft (R[i]); peak = std::max (peak, std::fabs (R[i])); }
+    }
+    const float pk = 20.0f * std::log10 (peak + 1.0e-9f);
+    const float prev = ui.outputPeakDb.load();
+    ui.outputPeakDb = pk > prev ? pk : std::max (pk, prev - 20.0f * (float) n / (float) sr);   // ricaduta 20 dB/s
 
     ui.inputLevelDb = 10.0f * std::log10 (msEnv + 1.0e-12f);
 }
@@ -303,7 +334,8 @@ void BandEngine::regenerateHarmonyFromHere()
     {
         if (offs[k].inst == KeysI)
         {
-            keys.noteOff (offs[k].stamp);
+            if (offs[k].slot >= 0) samplers[offs[k].slot].noteOff (offs[k].stamp, curSample);
+            else keys.noteOff (offs[k].stamp);
             pushMidi (0x82, offs[k].note, 0);
             offs[k] = offs[--numOffs];
         }
@@ -327,7 +359,8 @@ void BandEngine::onTick()
         if (offs[k].tick <= globalTick)
         {
             const Off o = offs[k];
-            if (o.inst == BassI) bass.noteOff (o.stamp);
+            if (o.slot >= 0) samplers[o.slot].noteOff (o.stamp, curSample);
+            else if (o.inst == BassI) bass.noteOff (o.stamp);
             else if (o.inst == KeysI) keys.noteOff (o.stamp);
             const uint8_t ch = o.inst == BassI ? 1 : (o.inst == KeysI ? 2 : 9);
             pushMidi ((uint8_t) (0x80 | ch), o.note, 0);
@@ -976,33 +1009,77 @@ void BandEngine::genFunkBar (const Bar& b, float I, bool first, bool last)
 }
 
 //==============================================================================
+int BandEngine::samplerSlotFor (int inst) const
+{
+    if (! params.internalSound || ! params.sampled) return -1;
+    int slot;
+    switch (inst)
+    {
+        case BassI:
+        {
+            const bool upright = params.bassType == 2 || (params.bassType == 0 && activeStyle == Jazz);
+            slot = upright ? SlotUpright : SlotBass;
+            if (! samplers[slot].hasInstrument()) slot = upright ? SlotBass : SlotUpright;
+            break;
+        }
+        case KeysI: slot = SlotKeys; break;
+        default:    slot = SlotDrums; break;
+    }
+    return samplers[slot].hasInstrument() ? slot : -1;
+}
+
 void BandEngine::fire (const Ev& e)
 {
-    const float v = std::clamp (e.vel, 0.0f, 1.0f);
+    float v = std::clamp (e.vel, 0.0f, 1.0f);
     const uint8_t mv = (uint8_t) std::clamp ((int) std::lround (v * 127.0f), 1, 127);
     uint32_t stamp = 0;
+    int slot = -1;
 
     if (params.internalSound)
     {
-        switch (e.inst)
+        slot = samplerSlotFor (e.inst);
+        if (slot >= 0)
         {
-            case KickI:   kick.trigger (v); break;
-            case SnareI:  snare.trigger (v); break;
-            case HatC:    hat.trigger (v, Hat::Closed); break;
-            case HatO:    hat.trigger (v, Hat::Open); break;
-            case HatFoot: hat.trigger (v * 0.6f, Hat::Foot); break;
-            case RideI:   ride.trigger (v); break;
-            case CrashI:  crash.trigger (v); break;
-            case BassI:   stamp = bass.noteOn (e.note, v); break;
-            case KeysI:   stamp = keys.noteOn (e.note, v); break;
-            default: break;
+            // umanizzazione: piccoli ritardi e variazioni di dinamica, diversi per strumento
+            const float h = std::clamp (params.humanize, 0.0f, 1.0f);
+            float maxMs = 1.0f, velVar = 0.05f;
+            switch (e.inst)
+            {
+                case KickI: case SnareI: maxMs = 2.0f; velVar = 0.06f; break;
+                case HatC: case HatO: case HatFoot: case RideI: maxMs = 5.0f; velVar = 0.10f; break;
+                case BassI:  maxMs = 5.0f; velVar = 0.06f; break;
+                case KeysI:  maxMs = 12.0f; velVar = 0.08f; break;
+                default: break;
+            }
+            const int delay = (int) (rand01() * maxMs * h * 0.001f * (float) sr);
+            v = std::clamp (v * (1.0f + (rand01() * 2.0f - 1.0f) * velVar * h), 0.02f, 1.0f);
+            static const float slotGain[NumSlots] = { 1.0f, 0.85f, 1.0f, 0.3f };
+            float gain = slotGain[slot];
+            if (e.inst == HatFoot) v *= 0.7f;
+            stamp = samplers[slot].noteOn (e.note, v, curSample + delay, gain);
+        }
+        else
+        {
+            switch (e.inst)
+            {
+                case KickI:   kick.trigger (v); break;
+                case SnareI:  snare.trigger (v); break;
+                case HatC:    hat.trigger (v, Hat::Closed); break;
+                case HatO:    hat.trigger (v, Hat::Open); break;
+                case HatFoot: hat.trigger (v * 0.6f, Hat::Foot); break;
+                case RideI:   ride.trigger (v); break;
+                case CrashI:  crash.trigger (v); break;
+                case BassI:   stamp = bass.noteOn (e.note, v); break;
+                case KeysI:   stamp = keys.noteOn (e.note, v); break;
+                default: break;
+            }
         }
     }
 
     const uint8_t ch = e.inst == BassI ? 1 : (e.inst == KeysI ? 2 : 9); // MIDI: basso ch2, piano ch3, batteria ch10
     pushMidi ((uint8_t) (0x90 | ch), e.note, mv);
     if (numOffs < kMaxOffs)
-        offs[numOffs++] = { globalTick + std::max<int> (1, e.dur), e.inst, e.note, stamp };
+        offs[numOffs++] = { globalTick + std::max<int> (1, e.dur), e.inst, e.note, stamp, (int8_t) slot };
 }
 
 void BandEngine::pushMidi (uint8_t status, uint8_t d1, uint8_t d2)

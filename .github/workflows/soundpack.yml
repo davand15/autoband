@@ -1,0 +1,51 @@
+name: Pacchetto suoni
+
+# Costruisce AutoBand-Suoni.zip dalle librerie originali e lo pubblica come release "suoni-v1".
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - tools/build_soundpack.py
+      - .github/workflows/soundpack.yml
+
+permissions:
+  contents: write
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dipendenze
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libsndfile1
+          pip install --quiet numpy scipy soundfile
+
+      - name: Scarica le librerie originali
+        run: |
+          mkdir -p src && cd src
+          git clone -q --depth 1 https://github.com/sfzinstruments/karoryfer.growlybass growlybass
+          git clone -q --depth 1 https://github.com/sfzinstruments/dsmolken.double-bass upright
+          git clone -q --depth 1 https://github.com/sfzinstruments/jlearman.jRhodes3c rhodes
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/sfzinstruments/drumgizmo.drskit drskit
+          cd drskit
+          git sparse-checkout set --no-cone '/DrumGizmo/DRSKit/Data/' \
+            $(for i in Kdrum_without_contact Snare Snare_rim Hihat_closed Hihat_open Hihat_foot Ride_tip Ride_tip_bell Crash_right_tip; do echo "/DrumGizmo/DRSKit/Samples/$i/"; done)
+
+      - name: Costruisci il pacchetto
+        run: |
+          python3 tools/build_soundpack.py --src src --out AutoBand-Suoni
+          cp src/drskit/LICENSE AutoBand-Suoni/LICENSE-DRSKit.txt || true
+          du -sh AutoBand-Suoni
+          zip -qr -9 AutoBand-Suoni.zip AutoBand-Suoni
+          ls -la AutoBand-Suoni.zip
+
+      - name: Pubblica la release suoni-v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete suoni-v1 --yes --cleanup-tag || true
+          gh release create suoni-v1 AutoBand-Suoni.zip \
+            --title "AutoBand - pacchetto suoni" \
+            --notes "Batteria DRSKit (DrumGizmo, CC-BY-4.0), basso Growlybass (CC0), contrabbasso Smolken (CC0), Rhodes jRhodes3c. Vedi CREDITI.txt."

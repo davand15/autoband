@@ -2,6 +2,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <vector>
 #include "BandEngine.h"
+#include "SoundLibrary.h"
 
 class AutoBandProcessor : public juce::AudioProcessor
 {
@@ -37,6 +38,7 @@ public:
 
     juce::AudioProcessorValueTreeState apvts;
     band::BandEngine engine;
+    SoundLibrary sounds { engine };
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
@@ -53,6 +55,9 @@ private:
     std::atomic<float>* pInternal = nullptr;
     std::atomic<float>* pHostSync = nullptr;
     std::atomic<float>* pMonitor = nullptr;
+    std::atomic<float>* pSampled = nullptr;
+    std::atomic<float>* pBassType = nullptr;
+    std::atomic<float>* pHumanize = nullptr;
 
     std::vector<float> inMono;
 

@@ -6,6 +6,7 @@
 #include <random>
 #include "Synths.h"
 #include "Chroma.h"
+#include "Sampler.h"
 
 namespace band {
 
@@ -55,6 +56,7 @@ struct UiState
     std::atomic<float> intensity { 0.5f }, inputIntensity { 0.0f }, inputLevelDb { -100.0f };
     std::atomic<int> heard { -1 };          // accordo che la band sente in questo momento
     std::atomic<bool> followingChords { false };
+    std::atomic<float> outputPeakDb { -100.0f };
     std::atomic<bool> playing { false };
 };
 
@@ -72,7 +74,13 @@ public:
         int style = Jazz, key = 0, mode = Lead;
         float intensity = 0.5f, surprise = 0.5f, follow = 0.7f, inputGain = 1.0f;
         bool internalSound = true;
+        bool sampled = true;          // usa i campioni quando sono caricati
+        int bassType = 0;             // 0 automatico (contrabbasso nel jazz), 1 elettrico, 2 contrabbasso
+        float humanize = 0.5f;        // 0 = a griglia, 1 = molto "umano"
     };
+
+    enum SamplerSlot { SlotDrums = 0, SlotBass, SlotUpright, SlotKeys, NumSlots };
+    Sampler& sampler (int slot) { return samplers[slot]; }
 
     struct MidiOut { int sampleOffset; uint8_t status, data1, data2; };
 
@@ -91,7 +99,7 @@ public:
 
 private:
     struct Ev { int16_t tick; uint8_t inst; uint8_t note; float vel; int16_t dur; };
-    struct Off { int64_t tick; uint8_t inst; uint8_t note; uint32_t stamp; };
+    struct Off { int64_t tick; uint8_t inst; uint8_t note; uint32_t stamp; int8_t slot; };
 
     static constexpr int kTicksPerBeat = 12, kTicksPerBar = 48;
     static constexpr int kMaxEv = 512, kMaxOffs = 256, kMaxMidi = 1024;
@@ -142,6 +150,10 @@ private:
     // rigenerazione parziale: filtri su addEv
     enum GenMask { GenDrums = 1, GenHarmony = 2, GenAll = 3 };
     int genMask = GenAll, minTick = 0;
+
+    Sampler samplers[NumSlots];
+    std::vector<float> tmpR;
+    int samplerSlotFor (int inst) const;
 
     Kick kick; Snare snare; Hat hat; Ride ride; Crash crash; Bass bass; Keys keys;
 

@@ -37,6 +37,20 @@ Risultati:
 - VST3: `build/AutoBand_artefacts/Release/VST3/AutoBand.vst3` → copialo in
   `C:\Program Files\Common Files\VST3` (Windows) o `~/Library/Audio/Plug-Ins/VST3` (Mac)
 
+
+## Suoni campionati
+
+AutoBand suona con campioni di strumenti veri (circa 35 MB):
+batteria DRSKit di DrumGizmo (CC-BY-4.0), basso elettrico Growlybass (CC0), contrabbasso pizzicato
+di D. Smolken (CC0) e Rhodes jRhodes3c. Nell'app premi **Scarica i suoni**: finiscono in
+`Musica/AutoBand/Suoni` e vengono caricati da soli a ogni avvio. Con **Cartella...** puoi sceglierne un'altra.
+
+- **Suoni**: Campionati o Sintetici.
+- **Basso**: Automatico (contrabbasso nel jazz, elettrico negli altri stili), Elettrico o Contrabbasso.
+- **Umanizzazione**: piccole variazioni di tempo e dinamica, come un musicista vero.
+
+Il pacchetto si costruisce con `tools/build_soundpack.py` (lo fa GitHub Actions e lo pubblica come release `suoni-v1`).
+
 ## Mac
 
 Serve Xcode 12.4 o più recente (quindi macOS 10.15.4 Catalina o successivo) e CMake

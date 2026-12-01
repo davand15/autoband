@@ -19,6 +19,11 @@ AutoBandProcessor::AutoBandProcessor()
     pInternal  = apvts.getRawParameterValue ("internal");
     pHostSync  = apvts.getRawParameterValue ("hostSync");
     pMonitor   = apvts.getRawParameterValue ("monitor");
+    pSampled   = apvts.getRawParameterValue ("sampled");
+    pBassType  = apvts.getRawParameterValue ("bassType");
+    pHumanize  = apvts.getRawParameterValue ("humanize");
+
+    sounds.reload();   // carica il pacchetto suoni dalla cartella predefinita, se c'è
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout AutoBandProcessor::createLayout()
@@ -48,6 +53,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoBandProcessor::createLay
     l.add (std::make_unique<AudioParameterBool>   (ParameterID { "internal", 1 }, "Suono interno", true));
     l.add (std::make_unique<AudioParameterBool>   (ParameterID { "hostSync", 1 }, "Segui la DAW", true));
     l.add (std::make_unique<AudioParameterBool>   (ParameterID { "monitor", 1 }, "Senti l'ingresso", false));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "sampled", 1 }, "Suoni",
+                                                   StringArray { "Sintetici", "Campionati" }, 1));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "bassType", 1 }, "Basso",
+                                                   StringArray { "Automatico", "Elettrico", "Contrabbasso" }, 0));
+    l.add (std::make_unique<AudioParameterFloat>  (ParameterID { "humanize", 1 }, "Umanizzazione",
+                                                   NormalisableRange<float> (0.0f, 1.0f), 0.5f));
     return l;
 }
 
@@ -97,6 +108,9 @@ void AutoBandProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     p.follow        = pFollow->load();
     p.inputGain     = juce::Decibels::decibelsToGain (pInputGain->load());
     p.internalSound = pInternal->load() > 0.5f;
+    p.sampled       = pSampled->load() > 0.5f;
+    p.bassType      = (int) pBassType->load();
+    p.humanize      = pHumanize->load();
 
     // 3) trasporto: nella DAW segue il play del progetto, da sola usa il tasto Play
     const bool useHost = ! isStandalone() && pHostSync->load() > 0.5f;
@@ -150,6 +164,7 @@ void AutoBandProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
 void AutoBandProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
     auto state = apvts.copyState();
+    state.setProperty ("soundFolder", sounds.getFolder().getFullPathName(), nullptr);
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
 }
@@ -158,7 +173,12 @@ void AutoBandProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
     if (auto xml = getXmlFromBinary (data, sizeInBytes))
         if (xml->hasTagName (apvts.state.getType()))
+        {
             apvts.replaceState (juce::ValueTree::fromXml (*xml));
+            const juce::String folder = apvts.state.getProperty ("soundFolder").toString();
+            if (folder.isNotEmpty() && juce::File (folder) != sounds.getFolder())
+                sounds.setFolder (juce::File (folder));
+        }
 
     // all'apertura la band non parte da sola
     if (auto* play = apvts.getParameter ("play"))

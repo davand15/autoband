@@ -41,6 +41,16 @@ struct Section
     uint16_t kickMask = 1, stabMask = 0;
     int8_t riff[16] {};
     bool riffGhost[16] {};
+    // "carattere" della sezione: come suona la band in questo giro
+    float energy = 0.5f;          // piano dell'energia (0 = sottovoce, 1 = al massimo)
+    bool breakdown = false;       // sezione svuotata (funk)
+    bool brushes = false;         // jazz con le spazzole
+    bool ride = true;             // ride (true) o charleston (false)
+    bool crossStick = false;      // rullante col bordo
+    uint8_t drumVar = 0, bassVar = 0, compA = 0, compB = 1, hatMode = 0;
+    uint16_t kickMaskB = 1, stabMaskB = 0, ghostMask = 0, openMask = 0;
+    int8_t riffB[16] {};
+    bool riffBGhost[16] {};
 };
 
 const char* noteName (int pc);
@@ -66,7 +76,8 @@ public:
     enum Style { Jazz = 0, Blues, Funk, NumStyles };
     enum Mode  { Lead = 0, Follow };
     enum Announce { None = 0, BreakNext, KeyChangeNext, FollowingYou, BreakAndKeyChange, FollowingChords, BackToLead };
-    enum Inst : uint8_t { KickI, SnareI, HatC, HatO, HatFoot, RideI, CrashI, BassI, KeysI };
+    enum Inst : uint8_t { KickI, SnareI, HatC, HatO, HatFoot, RideI, CrashI, BassI, KeysI,
+                          TomHi, TomMid, TomFloor, Crash2I, RideBellI, SideStick, BrushTap, BrushSwirl, RideBrush };
 
     struct Params
     {
@@ -130,7 +141,9 @@ private:
     int curSample = 0;
     bool pendingAllOff = false;
 
-    int prevVoiceLow = 55, prevBass = 36;
+    int prevVoiceLow = 55, prevBass = 36, prevTop = 70, walkDir = 1;
+    bool crashNext = false, compLayOut = false;
+    int jazzFig = 0, motifIdx = 0, silentBeats = 100, beatsSinceActive = 1000, phraseBars = 0;
 
     // ascolto
     float fastEnv = 0, slowEnv = 0, msEnv = 0;
@@ -174,6 +187,17 @@ private:
     void genBluesBar (const Bar& b, float I, bool first, bool last);
     void genFunkBar (const Bar& b, float I, bool first, bool last);
     void genBreakBar (const Bar& b);
+
+    // vocabolario musicale
+    void chooseFeel (Section& s, const Section* grooveSrc);
+    void drumFill (int startTick, float I, int kind);
+    void crashIn (float I);
+    void walkBar (const Bar& b, const Chord& next, float I, bool allowSkips);
+    void compKeys (const Bar& b, float I, int styleMotifs);
+    void keysLick (const Bar& b, int startTick, bool blues);
+    void voiceChord (int tick, const Chord& c, float vel, int dur, int minLow, int maxLow, bool shell);
+    bool playerPaused() const { return silentBeats >= 2 && silentBeats <= 16 && beatsSinceActive < 40; }
+    float playerBusy() const { return std::clamp ((inSmooth - 0.35f) * 2.0f, 0.0f, 1.0f); }
 
     Chord chordAt (int barOffset, int beat) const;
     bool chordAtHalf (int half, Chord& out) const;

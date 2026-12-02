@@ -31,7 +31,7 @@ jobs:
           git clone -q --depth 1 --filter=blob:none --sparse https://github.com/sfzinstruments/drumgizmo.drskit drskit
           cd drskit
           git sparse-checkout set --no-cone '/DrumGizmo/DRSKit/Data/' \
-            $(for i in Kdrum_without_contact Snare Snare_rim Hihat_closed Hihat_open Hihat_foot Ride_tip Ride_tip_bell Crash_right_tip; do echo "/DrumGizmo/DRSKit/Samples/$i/"; done)
+            $(for i in Kdrum_without_contact Snare Snare_rim Hihat_closed Hihat_open Hihat_foot Ride_tip Ride_tip_bell Crash_right_tip Tom1 Tom2 Tom3 Crash_left_tip Snare_whisker Snare_circle_whisker Ride_whisker; do echo "/DrumGizmo/DRSKit/Samples/$i/"; done)
 
       - name: Costruisci il pacchetto
         run: |

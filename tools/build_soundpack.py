@@ -112,6 +112,13 @@ DRUMS = [  # (cartella DRSKit, nota GM, durata massima s, gruppo, off_by)
     ("Crash_right_tip",       49, 4.0, 0, 0),
     ("Ride_tip",              51, 3.0, 0, 0),
     ("Ride_tip_bell",         53, 3.0, 0, 0),
+    ("Tom1",                  48, 1.6, 0, 0),
+    ("Tom2",                  45, 1.8, 0, 0),
+    ("Tom3",                  41, 2.2, 0, 0),
+    ("Crash_left_tip",        57, 4.0, 0, 0),
+    ("Snare_whisker",         40, 1.0, 0, 0),   # spazzola: colpo
+    ("Snare_circle_whisker",  39, 1.6, 0, 0),   # spazzola: giro sulla pelle
+    ("Ride_whisker",          59, 2.5, 0, 0),   # spazzola sul ride
 ]
 
 def read_drs_macros(data_dir):
@@ -158,7 +165,8 @@ def build_drums(src, out):
 
     # Bilanciamento: ogni pezzo ha un picco obiettivo per lo strato più forte; gli strati più deboli
     # restano più piano ma con una dinamica compressa (da -12 dB a 0), così anche i colpi leggeri si sentono.
-    TOP_DB = {36: -4.0, 37: -10.0, 38: -5.0, 42: -13.0, 44: -16.0, 46: -11.0, 49: -9.0, 51: -12.0, 53: -11.0}
+    TOP_DB = {36: -4.0, 37: -10.0, 38: -5.0, 42: -13.0, 44: -16.0, 46: -11.0, 49: -9.0, 51: -12.0, 53: -11.0,
+              48: -7.0, 45: -7.0, 41: -6.5, 57: -9.5, 40: -15.0, 39: -19.0, 59: -17.0}
     from collections import defaultdict
     by_note = defaultdict(lambda: defaultdict(list))
     for h in hits:

@@ -59,21 +59,6 @@ int clampBass (int n) { while (n < 28) n += 12; while (n > 50) n -= 12; return n
 
 int popcount16 (uint16_t m) { int c = 0; while (m) { c += m & 1; m >>= 1; } return c; }
 
-// voicing "rootless" da pianista jazz: intervalli sopra la fondamentale
-struct Voicing { int iv[4]; };
-const Voicing kVoicings[NumQualities][2] = {
-    { { { 4, 7, 11, 14 } },  { { 11, 14, 16, 19 } } }, // maj7
-    { { { 3, 7, 10, 14 } },  { { 10, 14, 15, 19 } } }, // m7
-    { { { 4, 9, 10, 14 } },  { { 10, 14, 16, 21 } } }, // 7
-    { { { 3, 6, 10, 12 } },  { { 10, 12, 15, 18 } } }, // m7b5
-    { { { 3, 6, 9, 12 } },   { { 9, 12, 15, 18 } } },  // dim7
-    { { { 4, 7, 9, 14 } },   { { 9, 14, 16, 19 } } },  // 6
-    { { { 3, 7, 9, 14 } },   { { 9, 14, 15, 19 } } },  // m6
-    { { { 4, 9, 10, 14 } },  { { 10, 14, 16, 21 } } }, // 9
-    { { { 3, 7, 10, 14 } },  { { 10, 14, 15, 19 } } }, // m9
-    { { { 5, 7, 10, 14 } },  { { 10, 14, 17, 19 } } }, // 7sus4
-};
-
 // profili tonali di Krumhansl-Kessler
 const float kMajProfile[12] = { 6.35f, 2.23f, 3.48f, 2.33f, 4.38f, 4.09f, 2.52f, 5.19f, 2.39f, 3.66f, 2.29f, 2.88f };
 const float kMinProfile[12] = { 6.33f, 2.68f, 3.52f, 5.38f, 2.60f, 3.53f, 2.54f, 4.75f, 3.98f, 2.69f, 3.34f, 3.17f };
@@ -125,7 +110,8 @@ void BandEngine::start (double startBeats)
     announceBarsLeft = 0; ui.announce = None;
     followKeyTarget = -1; keyCandidate = -1; keyCandidateCount = 0;
     onsetsBeat = midiOnsetsBeat = 0;
-    prevVoiceLow = 55; prevBass = 36;
+    prevVoiceLow = 55; prevBass = 36; prevTop = 70; walkDir = 1;
+    crashNext = false; compLayOut = false; jazzFig = 0; motifIdx = 0;
     followActive = followChanged = false; candidateCount = 0; ui.followingChords = false;
     genMask = GenAll; minTick = 0;
 
@@ -415,8 +401,11 @@ void BandEngine::beginBar()
     float target;
     if (params.mode == Lead)
     {
-        const float arc = 0.12f * params.surprise * ((float) barIdx / (float) std::max (1, s.length - 1));
-        target = params.intensity + s.intensityOffset + arc;
+        // arco dell'energia: ogni sezione ha il suo livello, e nelle ultime battute si prepara la successiva
+        float plan = s.energy;
+        if (nextReady && barIdx >= s.length - 2)
+            plan += (sec[1 - cur].energy - s.energy) * (float) (barIdx - (s.length - 3)) / 3.0f;
+        target = params.intensity + (plan - 0.5f) * (0.3f + 0.7f * params.surprise);
     }
     else
     {
@@ -443,6 +432,8 @@ void BandEngine::beginBeat()
     const float density = std::clamp ((float) (onsetsBeat + midiOnsetsBeat) / 3.0f, 0.0f, 1.0f);
     onsetsBeat = 0; midiOnsetsBeat = 0;
     const float raw = 0.5f * levelNorm + 0.5f * density;
+    if (levelNorm > 0.15f || density > 0.0f) { silentBeats = 0; beatsSinceActive = 0; }
+    else { if (silentBeats < 10000) ++silentBeats; if (beatsSinceActive < 10000) ++beatsSinceActive; }
     inSmooth += (raw - inSmooth) * 0.35f;
     ui.inputIntensity = inSmooth;
 
@@ -516,6 +507,7 @@ void BandEngine::generateSection (Section& s, int key, int homeKey, int id, cons
         case Funk:  genFunkSection (s, grooveSrc); break;
         default:    genJazzSection (s); break;
     }
+    chooseFeel (s, grooveSrc);
 }
 
 void BandEngine::genJazzSection (Section& s)
@@ -756,24 +748,400 @@ void BandEngine::addEv (int tick, Inst inst, int note, float vel, int dur)
     ev[numEv++] = { (int16_t) tick, (uint8_t) inst, (uint8_t) std::clamp (note, 0, 127), vel, (int16_t) dur };
 }
 
-void BandEngine::addChord (int tick, const Chord& c, float vel, int dur, int minLow, int maxLow)
+//==============================================================================
+// VOCABOLARIO: voicing, accompagnamento, walking, fill
+//==============================================================================
+namespace {
+
+struct VoicingSet { int8_t n; int8_t iv[6][5]; int8_t len[6]; uint8_t altered; };   // altered: bitmask voicing "alterati"
+
+// intervalli sopra la fondamentale (rootless e shell), per ogni qualità
+const VoicingSet kVoicingSets[NumQualities] = {
+    /* maj7 */ { 5, { { 4, 7, 11, 14 }, { 11, 14, 16, 19 }, { 4, 9, 11, 14 }, { 4, 11, 14 }, { 7, 11, 14, 16 } }, { 4, 4, 4, 3, 4 }, 0 },
+    /* m7   */ { 5, { { 3, 7, 10, 14 }, { 10, 14, 15, 19 }, { 5, 10, 15, 19 }, { 3, 10, 14 }, { 10, 15, 17 } }, { 4, 4, 4, 3, 3 }, 0 },
+    /* 7    */ { 6, { { 4, 9, 10, 14 }, { 10, 14, 16, 21 }, { 4, 10, 13, 21 }, { 4, 10, 15, 20 }, { 4, 10, 14 }, { 10, 16, 21 } }, { 4, 4, 4, 4, 3, 3 }, 0x0C },
+    /* m7b5 */ { 3, { { 3, 6, 10, 12 }, { 10, 12, 15, 18 }, { 3, 6, 10 } }, { 4, 4, 3 }, 0 },
+    /* dim7 */ { 2, { { 3, 6, 9, 12 }, { 9, 12, 15, 18 } }, { 4, 4 }, 0 },
+    /* 6    */ { 3, { { 4, 7, 9, 14 }, { 9, 14, 16, 19 }, { 4, 9, 14 } }, { 4, 4, 3 }, 0 },
+    /* m6   */ { 3, { { 3, 7, 9, 14 }, { 9, 14, 15, 19 }, { 3, 9, 14 } }, { 4, 4, 3 }, 0 },
+    /* 9    */ { 5, { { 4, 9, 10, 14 }, { 10, 14, 16, 21 }, { 4, 10, 14, 21 }, { 4, 10, 14 }, { 10, 16, 21 } }, { 4, 4, 4, 3, 3 }, 0 },
+    /* m9   */ { 4, { { 3, 7, 10, 14 }, { 10, 14, 15, 19 }, { 5, 10, 15, 19 }, { 3, 10, 14 } }, { 4, 4, 4, 3 }, 0 },
+    /* sus  */ { 3, { { 5, 7, 10, 14 }, { 10, 14, 17, 19 }, { 5, 10, 14, 19 } }, { 4, 4, 4 }, 0 },
+};
+
+const int8_t kScaleMaj[7]  = { 0, 2, 4, 5, 7, 9, 11 };
+const int8_t kScaleDor[7]  = { 0, 2, 3, 5, 7, 9, 10 };
+const int8_t kScaleMix[7]  = { 0, 2, 4, 5, 7, 9, 10 };
+const int8_t kScaleLoc[7]  = { 0, 1, 3, 5, 6, 8, 10 };
+const int8_t kScaleDim[7]  = { 0, 2, 3, 5, 6, 8, 9 };
+const int8_t kScaleBlues[6] = { 0, 3, 5, 6, 7, 10 };
+
+const int8_t* scaleOf (int q)
 {
-    int bestV = 0, bestLow = 0, bestDist = 1000;
-    for (int v = 0; v < 2; ++v)
+    switch (q)
     {
-        int low = 48 + c.root + kVoicings[c.q][v].iv[0];
-        while (low < minLow) low += 12;
-        while (low > maxLow) low -= 12;
-        const int d = std::abs (low - prevVoiceLow);
-        if (d < bestDist) { bestDist = d; bestV = v; bestLow = low; }
+        case Maj7: case Maj6: return kScaleMaj;
+        case Min7: case Min9: case Min6: return kScaleDor;
+        case Min7b5: return kScaleLoc;
+        case Dim7: return kScaleDim;
+        default: return kScaleMix;
     }
-    const Voicing& vo = kVoicings[c.q][bestV];
-    const int base = bestLow - vo.iv[0];
-    for (int i = 0; i < 4; ++i)
-        addEv (tick, KeysI, base + vo.iv[i], vel * (0.9f + 0.2f * rand01()), dur);
-    prevVoiceLow = bestLow;
 }
 
+bool inScale (int pc, const Chord& c)
+{
+    const int8_t* sc = scaleOf (c.q);
+    const int d = pcMod (pc - c.root);
+    for (int i = 0; i < 7; ++i) if (sc[i] == d) return true;
+    return false;
+}
+
+bool isChordTone (int pc, const Chord& c)
+{
+    const int d = pcMod (pc - c.root);
+    return d == 0 || d == thirdOf (c.q) || d == fifthOf (c.q) || d == seventhOf (c.q);
+}
+
+// ritmi di accompagnamento su due battute (tick 0..95): tick, durata, accento
+struct Hit { int8_t t, dur; float acc; };
+struct Motif { int8_t n; Hit h[6]; };
+
+const Motif kJazzMotifs[] = {
+    { 2, { { 0, 10, 1.0f }, { 20, 4, 0.8f } } },                                  // Charleston
+    { 2, { { 20, 16, 1.0f }, { 68, 4, 0.85f } } },                                // anticipi
+    { 3, { { 8, 4, 0.75f }, { 44, 4, 1.0f }, { 68, 10, 0.9f } } },
+    { 2, { { 32, 6, 0.9f }, { 80, 6, 1.0f } } },
+    { 3, { { 0, 30, 1.0f }, { 56, 4, 0.8f }, { 92, 4, 0.9f } } },
+    { 1, { { 44, 14, 1.0f } } },                                                  // un solo colpo, tanto spazio
+    { 4, { { 20, 4, 0.9f }, { 32, 4, 0.7f }, { 68, 4, 0.9f }, { 92, 4, 1.0f } } },
+    { 3, { { 12, 6, 0.8f }, { 44, 4, 1.0f }, { 72, 10, 0.9f } } },
+    { 2, { { 24, 20, 0.9f }, { 92, 4, 1.0f } } },
+};
+const Motif kBluesMotifs[] = {
+    { 4, { { 20, 3, 1.0f }, { 44, 3, 1.0f }, { 68, 3, 1.0f }, { 92, 3, 1.0f } } },   // colpi in levare
+    { 2, { { 8, 3, 0.8f }, { 44, 3, 1.0f } } },
+    { 3, { { 0, 22, 1.0f }, { 44, 3, 0.9f }, { 68, 3, 0.9f } } },
+    { 3, { { 12, 3, 0.9f }, { 36, 3, 0.9f }, { 92, 3, 1.0f } } },
+    { 2, { { 0, 40, 1.0f }, { 48, 40, 0.9f } } },                                   // tappeto
+    { 4, { { 20, 3, 0.9f }, { 32, 3, 0.7f }, { 56, 3, 0.8f }, { 92, 3, 1.0f } } },
+};
+const Motif kFunkMotifs[] = {
+    { 4, { { 6, 2, 1.0f }, { 18, 2, 0.8f }, { 54, 2, 1.0f }, { 66, 2, 0.8f } } },
+    { 3, { { 9, 2, 1.0f }, { 30, 2, 0.9f }, { 57, 2, 1.0f } } },
+    { 5, { { 6, 2, 1.0f }, { 15, 2, 0.7f }, { 30, 2, 0.9f }, { 54, 2, 1.0f }, { 87, 2, 0.9f } } },
+    { 2, { { 0, 30, 0.8f }, { 66, 2, 1.0f } } },
+    { 4, { { 3, 2, 0.9f }, { 21, 2, 0.9f }, { 42, 2, 1.0f }, { 69, 2, 0.9f } } },
+};
+constexpr int kNumJazzMotifs = (int) (sizeof (kJazzMotifs) / sizeof (Motif));
+constexpr int kNumBluesMotifs = (int) (sizeof (kBluesMotifs) / sizeof (Motif));
+constexpr int kNumFunkMotifs = (int) (sizeof (kFunkMotifs) / sizeof (Motif));
+
+// figure di "comping" della batteria jazz su due battute
+struct DHit { int8_t t; uint8_t inst; float vel; };
+struct DFig { int8_t n; DHit h[4]; };
+const DFig kJazzFigs[] = {
+    { 2, { { 32, 1, 0.35f }, { 44, 0, 0.5f } } },
+    { 2, { { 20, 1, 0.3f }, { 44, 1, 0.4f } } },
+    { 3, { { 8, 0, 0.4f }, { 56, 1, 0.35f }, { 92, 1, 0.45f } } },
+    { 2, { { 68, 1, 0.35f }, { 92, 0, 0.55f } } },
+    { 3, { { 44, 1, 0.4f }, { 80, 1, 0.3f }, { 92, 0, 0.5f } } },
+    { 3, { { 20, 1, 0.3f }, { 56, 1, 0.3f }, { 68, 1, 0.4f } } },
+    { 2, { { 36, 1, 0.3f }, { 68, 0, 0.45f } } },
+    { 0, {} },
+};
+constexpr int kNumJazzFigs = (int) (sizeof (kJazzFigs) / sizeof (DFig));
+
+} // namespace
+
+void BandEngine::addChord (int tick, const Chord& c, float vel, int dur, int minLow, int maxLow)
+{
+    voiceChord (tick, c, vel, dur, minLow, maxLow, false);
+}
+
+// Sceglie un voicing tra varie possibilità, muovendo le voci il meno possibile e con una "melodia" in cima.
+void BandEngine::voiceChord (int tick, const Chord& c, float vel, int dur, int minLow, int maxLow, bool shell)
+{
+    const VoicingSet& vs = kVoicingSets[c.q];
+    const float alterChance = 0.15f + 0.45f * params.surprise * curIntensity;
+    int bestV = 0, bestBase = 48;
+    float bestCost = 1.0e9f;
+    bool hasShell = false, hasFull = false;
+    for (int v = 0; v < vs.n; ++v) { if (vs.len[v] == 3) hasShell = true; else hasFull = true; }
+    for (int v = 0; v < vs.n; ++v)
+    {
+        const int len = vs.len[v];
+        if (shell && hasShell && len != 3) continue;
+        if (! shell && hasFull && len == 3) continue;
+        if (((vs.altered >> v) & 1) && ! chance (alterChance)) continue;
+        int low = 48 + c.root + vs.iv[v][0];
+        while (low < minLow) low += 12;
+        while (low > maxLow) low -= 12;
+        const int base = low - vs.iv[v][0];
+        const int top = base + vs.iv[v][len - 1];
+        float cost = (float) std::abs (low - prevVoiceLow) + 0.6f * (float) std::abs (top - prevTop) + 3.0f * rand01();
+        if (top > 80) cost += 6.0f;
+        if (cost < bestCost) { bestCost = cost; bestV = v; bestBase = base; }
+    }
+    const int len = vs.len[bestV];
+    for (int i = 0; i < len; ++i)
+    {
+        const float top = (i == len - 1) ? 1.08f : 1.0f;   // la nota in cima canta un po' di più
+        addEv (tick, KeysI, bestBase + vs.iv[bestV][i], std::clamp (vel * top * (0.9f + 0.2f * rand01()), 0.05f, 1.0f), dur);
+    }
+    prevVoiceLow = bestBase + vs.iv[bestV][0];
+    prevTop = bestBase + vs.iv[bestV][len - 1];
+}
+
+// Accompagnamento delle tastiere: un ritmo su due battute, ripetuto e variato, con pause vere.
+void BandEngine::compKeys (const Bar& b, float I, int style)
+{
+    const Section& s = sec[cur];
+    const int phrasePos = barIdx % 2;
+    if (phrasePos == 0)
+    {
+        // ogni due battute: tengo il motivo, lo cambio, oppure lascio spazio
+        motifIdx = (chance (0.65f) ? s.compA : s.compB);
+        if (chance (0.12f + 0.15f * params.surprise)) motifIdx = randInt (64);
+        compLayOut = chance (0.08f + 0.25f * (1.0f - I) + 0.35f * playerBusy());
+        if (barIdx == 0) compLayOut = false;
+    }
+    if (compLayOut) return;
+
+    const Motif* lib = style == Jazz ? kJazzMotifs : style == Blues ? kBluesMotifs : kFunkMotifs;
+    const int libN = style == Jazz ? kNumJazzMotifs : style == Blues ? kNumBluesMotifs : kNumFunkMotifs;
+    const Motif& m = lib[motifIdx % libN];
+    const float kv = (style == Funk ? 0.42f : 0.36f) + 0.32f * I;
+    const int minLow = style == Funk ? 58 : 50, maxLow = style == Funk ? 69 : 61;
+    const bool shell = I < 0.35f && style != Funk;
+    const Chord nx = chordAt (1, 0);
+
+    int played = 0;
+    for (int k = 0; k < m.n; ++k)
+    {
+        int t = m.h[k].t - phrasePos * 48;
+        if (t < 0 || t >= 48) continue;
+        if (chance (0.12f + 0.2f * playerBusy())) continue;                    // ogni tanto salta un colpo
+        if (style != Funk && chance (0.15f * params.surprise) && t >= 4 && t <= 40) t += chance (0.5f) ? 4 : -4;   // sposta di una terzina
+        const int beat = t / 12;
+        Chord ch = (b.split && beat >= 2) ? b.c[1] : b.c[0];
+        if (t >= 44 && chance (0.7f)) ch = nx;                                  // anticipo dell'accordo dopo
+        voiceChord (t, ch, kv * m.h[k].acc, m.h[k].dur, minLow, maxLow, shell);
+        ++played;
+    }
+    // a energia alta, un colpo in più
+    if (chance (0.25f * I) && style != Funk)
+    {
+        const int t = (randInt (4) * 12 + 8);
+        voiceChord (t, (b.split && t >= 24) ? b.c[1] : b.c[0], kv * 0.8f, 4, minLow, maxLow, true);
+    }
+    // blues ad alta energia: tremolo in terzine sull'ultimo movimento
+    if (style == Blues && I > 0.7f && chance (0.3f) && played < 3)
+        for (int t = 36; t < 48; t += 4) voiceChord (t, b.split ? b.c[1] : b.c[0], kv * 0.6f, 3, minLow, maxLow, true);
+    // funk: pennate "smorzate" leggere
+    if (style == Funk && I > 0.6f && ! s.breakdown)
+        for (int t = 3; t < 48; t += 12) if (chance (0.3f)) voiceChord (t, b.c[0], 0.18f, 1, minLow, maxLow, true);
+}
+
+// Una frase breve del Rhodes, quando lasci spazio.
+void BandEngine::keysLick (const Bar& b, int startTick, bool blues)
+{
+    const Chord c = b.split ? b.c[1] : b.c[0];
+    int note = nearestNote (c.root + (chance (0.5f) ? thirdOf (c.q) : fifthOf (c.q)), prevTop + 2, 64, 82);
+    const int step = blues ? 4 : (chance (0.5f) ? 4 : 6);
+    const int dir = chance (0.6f) ? -1 : 1;
+    for (int t = startTick; t < 48; t += step)
+    {
+        addEv (t, KeysI, note, 0.42f + 0.2f * rand01(), step - 1);
+        // passo successivo nella scala dell'accordo (o pentatonica blues)
+        for (int k = 1; k <= 4; ++k)
+        {
+            const int cand = note + dir * k;
+            const int d = pcMod (cand - c.root);
+            bool ok = false;
+            if (blues) { for (int i = 0; i < 6; ++i) if (kScaleBlues[i] == d) ok = true; }
+            else ok = inScale (cand, c);
+            if (ok) { note = cand; break; }
+        }
+    }
+}
+
+// Walking bass: frasi che puntano alla fondamentale dell'accordo successivo.
+void BandEngine::walkBar (const Bar& b, const Chord& nx, float I, bool allowSkips)
+{
+    const Chord c0 = b.c[0], c1 = b.split ? b.c[1] : b.c[0];
+    int n[4];
+    // battere 1: la fondamentale (ogni tanto la terza)
+    int first = c0.root;
+    if (chance (0.12f)) first = c0.root + thirdOf (c0.q);
+    n[0] = nearestNote (first, prevBass, 28, 46);
+
+    // battere 4: nota di avvicinamento all'accordo dopo (cromatica, di scala o quinta sopra)
+    const Chord& tgtC = nx;
+    const int target = nearestNote (tgtC.root, n[0] + walkDir * 3, 28, 46);
+    auto approach = [&] (int tgt, const Chord& cur)
+    {
+        const float r = rand01();
+        if (r < 0.45f) return tgt + (chance (0.55f) ? -1 : 1);
+        if (r < 0.8f)
+        {
+            for (int k = 2; k >= 1; --k) { const int up = tgt + k, dn = tgt - k; if (inScale (dn, cur)) return dn; if (inScale (up, cur)) return up; }
+            return tgt - 2;
+        }
+        return tgt + 7 <= 48 ? tgt + 7 : tgt - 5;
+    };
+
+    if (b.split)
+    {
+        n[2] = nearestNote (c1.root, n[0], 28, 46);
+        n[1] = approach (n[2], c0);
+        n[3] = approach (target, c1);
+    }
+    else
+    {
+        n[3] = approach (target, c0);
+        // battere 2 e 3: cerco la linea più cantabile tra n[0] e n[3]
+        float best = 1.0e9f;
+        n[1] = n[0] + 2; n[2] = n[0] + 4;
+        for (int a = n[0] - 5; a <= n[0] + 5; ++a)
+            for (int c = a - 5; c <= a + 5; ++c)
+            {
+                if (a < 28 || a > 50 || c < 28 || c > 50) continue;
+                float cost = 0;
+                const int s1 = std::abs (a - n[0]), s2 = std::abs (c - a), s3 = std::abs (n[3] - c);
+                for (int st : { s1, s2, s3 }) cost += st == 0 ? 6.0f : st <= 2 ? 0.0f : st <= 4 ? 1.0f : 2.5f;
+                cost += isChordTone (a, c0) ? 0.0f : inScale (a, c0) ? 1.0f : 3.0f;
+                cost += isChordTone (c, c0) ? 0.0f : inScale (c, c0) ? 1.2f : 3.0f;
+                if ((a - n[0]) * walkDir < 0) cost += 0.8f;                       // direzione della frase
+                if (c == n[3]) cost += 4.0f;
+                cost += 2.0f * rand01();
+                if (cost < best) { best = cost; n[1] = a; n[2] = c; }
+            }
+    }
+    for (int i = 0; i < 4; ++i) n[i] = clampBass (n[i]);
+
+    for (int i = 0; i < 4; ++i)
+    {
+        const float v = (i == 0 ? 0.84f : 0.72f) * (0.85f + 0.15f * I) * (0.92f + 0.16f * rand01());
+        addEv (i * 12, BassI, n[i], v, 11);
+    }
+    // abbellimenti: terzina "rake" sul 4, nota morta leggera
+    if (allowSkips && chance (0.1f + 0.15f * I))
+        addEv (44, BassI, n[3] + (n[3] < target ? 1 : -1) * (std::abs (target - n[3]) > 1 ? 1 : 0), 0.5f, 3);
+    else if (allowSkips && chance (0.12f * I))
+        addEv (32, BassI, n[2], 0.22f, 2);
+
+    if (n[3] > 44) walkDir = -1; else if (n[3] < 33) walkDir = 1; else if (chance (0.25f)) walkDir = -walkDir;
+    prevBass = n[3];
+}
+
+// Fill di batteria dalla posizione startTick alla fine della battuta.
+// kind: 0 terzine di rullante, 1 tom in discesa, 2 sedicesimi rullante/tom (funk), 3 "bomba" jazz, 4 colpi all'unisono
+void BandEngine::drumFill (int startTick, float I, int kind)
+{
+    const float v0 = 0.35f + 0.4f * I;
+    auto tomAt = [] (float pos) { return pos < 0.25f ? SnareI : pos < 0.5f ? TomHi : pos < 0.75f ? TomMid : TomFloor; };
+    auto noteOf = [] (int inst) { return inst == SnareI ? 38 : inst == TomHi ? 48 : inst == TomMid ? 45 : 41; };
+    const int len = 48 - startTick;
+    switch (kind)
+    {
+        case 0:
+            for (int t = startTick; t < 48; t += 4)
+                addEv (t, SnareI, 38, v0 * (0.55f + 0.45f * (float) (t - startTick) / (float) len) * (t % 12 == 0 ? 1.1f : 0.85f));
+            break;
+        case 1:
+            for (int t = startTick; t < 48; t += (I > 0.65f ? 3 : 6))
+            {
+                const int inst = tomAt ((float) (t - startTick) / (float) len);
+                addEv (t, (Inst) inst, noteOf (inst), v0 * (t % 6 == 0 ? 1.0f : 0.8f));
+            }
+            break;
+        case 2:
+            for (int t = startTick; t < 48; t += 3)
+            {
+                const bool tom = chance (0.4f);
+                const int inst = tom ? tomAt ((float) (t - startTick) / (float) len) : SnareI;
+                addEv (t, (Inst) inst, noteOf (inst), v0 * (t % 6 == 0 ? 1.0f : 0.7f));
+            }
+            break;
+        case 3:
+            addEv (std::max (startTick, 32), SnareI, 38, v0 * 0.9f);
+            addEv (44, KickI, 36, v0 * 1.1f);
+            break;
+        default:
+            addEv (std::max (startTick, 36), SnareI, 38, v0); addEv (std::max (startTick, 36), KickI, 36, v0);
+            addEv (44, SnareI, 38, v0 * 1.1f); addEv (44, KickI, 36, v0 * 1.1f);
+            break;
+    }
+    crashNext = true;
+}
+
+void BandEngine::crashIn (float I)
+{
+    const bool two = chance (0.35f);
+    addEv (0, two ? Crash2I : CrashI, two ? 57 : 49, 0.5f + 0.4f * I);
+    addEv (0, KickI, 36, 0.75f + 0.2f * I);
+    crashNext = false;
+}
+
+// Il "carattere" di una sezione: energia prevista e scelte di arrangiamento.
+void BandEngine::chooseFeel (Section& s, const Section* src)
+{
+    static const float plan[8] = { 0.4f, 0.55f, 0.7f, 0.85f, 0.45f, 0.6f, 0.9f, 0.3f };
+    s.energy = params.mode == Lead ? std::clamp (plan[s.id % 8] + (rand01() - 0.5f) * 0.14f, 0.0f, 1.0f) : 0.5f;
+    const float e = s.energy;
+    s.breakdown = activeStyle == Funk && params.mode == Lead && e < 0.35f && chance (0.5f + 0.4f * params.surprise);
+    s.brushes = activeStyle == Jazz && e < 0.42f && params.bpm < 170.0f && chance (0.7f);
+    s.ride = ! (activeStyle == Jazz && ! s.brushes && e < 0.55f && chance (0.35f));
+    s.crossStick = activeStyle != Jazz && e < 0.4f && chance (0.5f);
+    s.drumVar = (uint8_t) randInt (3);
+    s.hatMode = (uint8_t) (e < 0.4f ? 2 : e < 0.7f ? (chance (0.5f) ? 0 : 1) : 1);
+
+    switch (activeStyle)
+    {
+        case Jazz:
+            s.bassVar = (uint8_t) (e < 0.38f ? 1 : 0);
+            s.compA = (uint8_t) randInt (kNumJazzMotifs);
+            s.compB = (uint8_t) randInt (kNumJazzMotifs);
+            break;
+        case Blues:
+            s.bassVar = (uint8_t) (e < 0.35f ? 3 : e < 0.6f ? (chance (0.5f) ? 0 : 2) : (chance (0.5f) ? 0 : 1));
+            s.compA = (uint8_t) randInt (kNumBluesMotifs);
+            s.compB = (uint8_t) randInt (kNumBluesMotifs);
+            s.ride = e > 0.62f;
+            break;
+        default:
+        {
+            s.compA = (uint8_t) randInt (kNumFunkMotifs);
+            s.compB = (uint8_t) randInt (kNumFunkMotifs);
+            if (src != nullptr)
+            {
+                s.kickMaskB = src->kickMaskB; s.ghostMask = src->ghostMask; s.openMask = src->openMask; s.stabMaskB = src->stabMaskB;
+                for (int i = 0; i < 16; ++i) { s.riffB[i] = src->riffB[i]; s.riffBGhost[i] = src->riffBGhost[i]; }
+                s.compA = src->compA; s.compB = src->compB;
+                break;
+            }
+            // seconda battuta del groove: variazione della prima
+            s.kickMaskB = s.kickMask;
+            static const int kickVar[] = { 3, 7, 9, 11, 13, 14 };
+            s.kickMaskB = (uint16_t) (s.kickMaskB ^ (1u << kickVar[randInt (6)]));
+            s.kickMaskB |= 1u;
+            for (int i = 0; i < 16; ++i) { s.riffB[i] = s.riff[i]; s.riffBGhost[i] = s.riffGhost[i]; }
+            for (int i = 0; i < 16; ++i)
+                if ((s.kickMaskB & (1u << i)) && ! (s.kickMask & (1u << i)) && s.riffB[i] == -128) s.riffB[i] = chance (0.5f) ? 12 : 7;
+            if (chance (0.6f)) { s.riffB[14] = 10; s.riffB[15] = 11; s.riffBGhost[14] = false; }   // risalita verso l'1
+            static const int ghostCand[] = { 1, 3, 6, 7, 9, 11, 13, 15 };
+            s.ghostMask = 0;
+            const int ng = 2 + randInt (4);
+            for (int k = 0; k < ng; ++k) s.ghostMask = (uint16_t) (s.ghostMask | (1u << ghostCand[randInt (8)]));
+            static const int openCand[] = { 2, 6, 10, 14, 15, 7 };
+            s.openMask = (uint16_t) (1u << openCand[randInt (6)]);
+            s.stabMaskB = s.stabMask ^ (uint16_t) (1u << (randInt (8) * 2 + 1));
+            break;
+        }
+    }
+}
+
+//==============================================================================
 void BandEngine::generateBarEvents()
 {
     numEv = 0;
@@ -786,7 +1154,7 @@ void BandEngine::generateBarEvents()
 void BandEngine::genBreakBar (const Bar& b)
 {
     // stop sull'1, poi silenzio (con il charleston col piede per tenere il tempo) e attacco finale
-    addEv (0, CrashI, 49, 0.7f);
+    addEv (0, chance (0.5f) ? CrashI : Crash2I, chance (0.5f) ? 49 : 57, 0.7f);
     addEv (0, KickI, 36, 0.9f);
     const int n = nearestNote (b.c[0].root, prevBass, 28, 45);
     addEv (0, BassI, n, 0.85f, 5);
@@ -794,218 +1162,254 @@ void BandEngine::genBreakBar (const Bar& b)
     addChord (0, b.c[0], 0.6f, 5);
     addEv (12, HatFoot, 44, 0.45f);
     addEv (36, HatFoot, 44, 0.45f);
-    addEv (40, SnareI, 38, 0.45f);
-    addEv (44, SnareI, 38, 0.6f);
+    if (chance (0.5f)) drumFill (36, 0.6f, activeStyle == Funk ? 2 : 0);
+    else { addEv (40, SnareI, 38, 0.45f); addEv (44, SnareI, 38, 0.6f); crashNext = true; }
 }
 
+//------------------------------------------------------------------------------ JAZZ
 void BandEngine::genJazzBar (const Bar& b, float I, bool first, bool last)
 {
-    const bool twoFeel = I < 0.3f;
-    const float rv = 0.6f + 0.4f * I;
+    const Section& s = sec[cur];
+    const bool phraseEnd = (barIdx % 4) == 3;
+    const float nextEnergy = nextReady ? sec[1 - cur].energy : s.energy;
 
-    // --- batteria: ride swing, charleston su 2 e 4, comping del rullante
-    if (first && I > 0.45f) addEv (0, CrashI, 49, 0.45f + 0.4f * I);
-    for (int bt = 0; bt < 4; ++bt) addEv (bt * 12, RideI, 51, (bt % 2 ? 0.8f : 0.62f) * rv);
-    addEv (12 + 8, RideI, 51, 0.42f * rv);
-    addEv (36 + 8, RideI, 51, 0.42f * rv);
-    if (I > 0.6f)
+    if (genMask & GenDrums)
     {
-        if (chance (I - 0.45f)) addEv (8, RideI, 51, 0.35f);
-        if (chance (I - 0.45f)) addEv (24 + 8, RideI, 51, 0.35f);
-    }
-    addEv (12, HatFoot, 44, 0.5f);
-    addEv (36, HatFoot, 44, 0.5f);
-    if (I > 0.35f) for (int bt = 0; bt < 4; ++bt) addEv (bt * 12, KickI, 36, 0.12f);
-    if (chance (I * 0.35f)) addEv (randInt (4) * 12 + 8, KickI, 36, 0.55f + 0.3f * I);
-    const bool fill = last && I > 0.5f;
-    for (int bt = 0; bt < (fill ? 3 : 4); ++bt)
-        if (chance (0.1f + 0.3f * I)) addEv (bt * 12 + 8, SnareI, 38, 0.18f + 0.3f * rand01() * I);
-    if (fill)
-    {
-        addEv (36, SnareI, 38, 0.45f); addEv (40, SnareI, 38, 0.55f);
-        addEv (44, SnareI, 38, 0.7f);  addEv (44, KickI, 36, 0.6f);
+        if (crashNext || (first && I > 0.5f && chance (0.6f))) crashIn (I);
+        const float rv = 0.55f + 0.45f * I;
+
+        if (s.brushes)
+        {
+            // spazzole: giro sulla pelle sui movimenti forti, colpi su 2 e 4, terzine leggere
+            addEv (0, BrushSwirl, 39, 0.5f + 0.2f * I);
+            addEv (24, BrushSwirl, 39, 0.45f + 0.2f * I);
+            addEv (12, BrushTap, 40, 0.55f * rv + 0.15f);
+            addEv (36, BrushTap, 40, 0.55f * rv + 0.15f);
+            if (chance (0.6f)) addEv (20, BrushTap, 40, 0.25f);
+            if (chance (0.6f)) addEv (44, BrushTap, 40, 0.28f);
+            if (I > 0.35f) for (int bt = 0; bt < 4; ++bt) addEv (bt * 12, RideBrush, 59, 0.3f * rv);
+        }
+        else if (s.ride)
+        {
+            // ride: lo "spang-a-lang", con varianti
+            const int var = (s.drumVar + (barIdx % 4 == 2 ? 1 : 0)) % 3;
+            for (int bt = 0; bt < 4; ++bt) addEv (bt * 12, RideI, 51, (bt % 2 ? 0.8f : 0.6f) * rv);
+            if (var != 1 || barIdx % 2 == 0) addEv (20, RideI, 51, 0.42f * rv);
+            addEv (44, RideI, 51, 0.42f * rv);
+            if (var == 1 && chance (0.5f)) addEv (32, RideI, 51, 0.35f * rv);
+            if (var == 2 || I > 0.7f) { if (chance (0.5f + 0.3f * I)) addEv (8, RideI, 51, 0.3f); if (chance (0.4f + 0.3f * I)) addEv (32, RideI, 51, 0.3f); }
+            if (barIdx % 4 == 0 && I > 0.75f && chance (0.4f)) addEv (0, RideBellI, 53, 0.5f);
+        }
+        else
+        {
+            // primo chorus "sul charleston": bacchetta sui piatti chiusi
+            for (int bt = 0; bt < 4; ++bt) addEv (bt * 12, HatC, 42, (bt % 2 ? 0.5f : 0.38f) * rv);
+            addEv (20, HatC, 42, 0.3f * rv); addEv (44, HatC, 42, 0.3f * rv);
+        }
+        if (s.ride || s.brushes) { addEv (12, HatFoot, 44, 0.5f); addEv (36, HatFoot, 44, 0.5f); }
+
+        if (! s.brushes)
+        {
+            if (I > 0.42f) for (int bt = 0; bt < 4; ++bt) addEv (bt * 12, KickI, 36, 0.09f);   // cassa "piuma"
+            // comping di rullante e cassa: figure su due battute
+            if (barIdx % 2 == 0) jazzFig = chance (0.25f + 0.6f * I) ? randInt (kNumJazzFigs) : kNumJazzFigs - 1;
+            const DFig& f = kJazzFigs[jazzFig];
+            for (int k = 0; k < f.n; ++k)
+            {
+                const int t = f.h[k].t - (barIdx % 2) * 48;
+                if (t < 0 || t >= 48 || (phraseEnd && t >= 36)) continue;
+                const Inst inst = f.h[k].inst ? SnareI : KickI;
+                addEv (t, inst, inst == SnareI ? 38 : 36, f.h[k].vel * (0.7f + 0.6f * I));
+            }
+            for (int bt = 0; bt < 4; ++bt) if (chance (0.08f + 0.15f * I)) addEv (bt * 12 + 8, SnareI, 38, 0.13f);   // note fantasma
+            if (s.crossStick && I < 0.4f) addEv (36, SideStick, 37, 0.4f);
+        }
+
+        // fine frase: preparo la frase dopo
+        const bool bigger = last && nextEnergy > s.energy + 0.1f;
+        if ((phraseEnd || last) && chance (0.25f + 0.45f * I + (last ? 0.25f : 0.0f) - 0.3f * playerBusy()))
+        {
+            if (s.brushes) { addEv (40, BrushTap, 40, 0.4f); addEv (44, BrushTap, 40, 0.5f); }
+            else if (bigger) drumFill (24, std::max (I, 0.6f), chance (0.5f) ? 1 : 0);
+            else drumFill (I < 0.5f ? 32 : 36, I, I < 0.5f ? 3 : (chance (0.5f) ? 0 : 1));
+            if (s.brushes) crashNext = false;
+        }
     }
 
-    // --- basso: walking (o "two feel" a bassa intensità)
+    // basso: two-feel nelle sezioni tranquille, walking nelle altre
     const Chord c0 = b.c[0], c1 = b.split ? b.c[1] : b.c[0];
     const Chord nx = chordAt (1, 0);
-    if (twoFeel)
+    if (s.bassVar == 1 || I < 0.25f)
     {
         const int n0 = nearestNote (c0.root, prevBass, 28, 45);
-        addEv (0, BassI, n0, 0.75f, 24);
+        addEv (0, BassI, n0, 0.78f, 22);
         int n2;
         if (b.split) n2 = nearestNote (c1.root, n0, 28, 45);
-        else if (chance (0.5f)) n2 = nearestNote (c0.root + fifthOf (c0.q), n0, 28, 47);
+        else if (chance (0.45f)) n2 = nearestNote (c0.root + fifthOf (c0.q), n0, 28, 47);
         else n2 = clampBass (nearestNote (nx.root, n0, 28, 45) + (chance (0.5f) ? 1 : -1));
-        addEv (24, BassI, n2, 0.7f, 24);
+        addEv (24, BassI, n2, 0.72f, chance (0.3f) ? 10 : 22);
+        if (chance (0.25f)) addEv (44, BassI, clampBass (nearestNote (nx.root, n2, 28, 45) + (chance (0.5f) ? 1 : -1)), 0.55f, 3);
         prevBass = n2;
     }
-    else
-    {
-        int n[4];
-        n[0] = nearestNote (c0.root, prevBass, 28, 45);
-        if (! b.split)
-        {
-            const int opts1[3] = { thirdOf (c0.q), fifthOf (c0.q), 2 };
-            const int o1 = opts1[randInt (3)];
-            n[1] = nearestNote (c0.root + o1, n[0], 28, 48);
-            const int opts2[3] = { fifthOf (c0.q), seventhOf (c0.q), thirdOf (c0.q) };
-            int o2 = opts2[randInt (3)];
-            if (o2 == o1) o2 = seventhOf (c0.q);
-            n[2] = nearestNote (c0.root + o2, n[1], 28, 48);
-            if (n[2] == n[1]) n[2] = nearestNote (c0.root, n[1], 28, 48);
-        }
-        else
-        {
-            n[2] = nearestNote (c1.root, n[0], 28, 45);
-            n[1] = chance (0.5f) ? clampBass (n[2] + (chance (0.5f) ? 1 : -1))
-                                 : nearestNote (c0.root + fifthOf (c0.q), n[0], 28, 47);
-        }
-        const int target = nearestNote (nx.root, n[2], 28, 45);
-        const int r = randInt (3);
-        n[3] = r == 0 ? target - 1 : (r == 1 ? target + 1 : (target + 7 <= 48 ? target + 7 : target - 5));
-        if (n[3] == n[2]) n[3] = target + 1;
-        n[3] = clampBass (n[3]);
-        for (int i = 0; i < 4; ++i)
-            addEv (i * 12, BassI, n[i], (i == 0 ? 0.82f : 0.72f) * (0.85f + 0.15f * I), 12);
-        prevBass = n[3];
-    }
+    else walkBar (b, nx, I, true);
 
-    // --- piano: comping libero
-    const float kv = 0.35f + 0.3f * I;
-    if (twoFeel && chance (0.4f))
-    {
-        addChord (0, c0, kv, b.split ? 22 : 44);
-        if (b.split) addChord (24, c1, kv, 22);
-        return;
-    }
-    static const int cand[8] = { 0, 8, 20, 24, 32, 12, 36, 44 };
-    bool used[8] = {};
-    int hits = 1 + (chance (I) ? 1 : 0) + (chance (I * 0.6f) ? 1 : 0);
-    if (b.split)
-    {
-        const int idx = chance (0.5f) ? 2 : 3; // 20 = anticipo, 24 = sul 3
-        addChord (cand[idx], c1, kv, chance (0.5f) ? 5 : 12);
-        used[idx] = true; --hits;
-    }
-    for (int h = 0; h < hits; ++h)
-    {
-        int idx = randInt (8);
-        for (int tries = 0; used[idx] && tries < 8; ++tries) idx = (idx + 1) % 8;
-        if (used[idx]) break;
-        used[idx] = true;
-        const int t = cand[idx];
-        Chord ch = (b.split && t >= 20) ? c1 : c0;
-        if (t == 44 && chance (0.5f)) ch = nx; // anticipo della battuta dopo
-        addChord (t, ch, kv, chance (0.4f + 0.3f * (1.0f - I)) ? 14 : 5);
-    }
+    // piano: accompagnamento, e una frase quando lasci spazio
+    if (playerPaused() && phraseEnd && chance (0.55f)) keysLick (b, 24, false);
+    else compKeys (b, I, Jazz);
 }
 
+//------------------------------------------------------------------------------ BLUES
 void BandEngine::genBluesBar (const Bar& b, float I, bool first, bool last)
 {
-    // --- batteria: shuffle
-    if (first && I > 0.4f) addEv (0, CrashI, 49, 0.45f + 0.35f * I);
-    for (int bt = 0; bt < 4; ++bt)
-    {
-        if (I < 0.6f) { addEv (bt * 12, HatC, 42, 0.42f); addEv (bt * 12 + 8, HatC, 42, 0.26f); }
-        else          { addEv (bt * 12, RideI, 51, 0.6f); addEv (bt * 12 + 8, RideI, 51, 0.4f); }
-    }
-    const bool fill = last && I > 0.55f;
-    addEv (12, SnareI, 38, 0.45f + 0.4f * I);
-    if (! fill) addEv (36, SnareI, 38, 0.45f + 0.4f * I);
-    addEv (0, KickI, 36, 0.75f);
-    addEv (24, KickI, 36, 0.7f);
-    if (chance (I * 0.5f)) addEv (20, KickI, 36, 0.5f);
-    if (chance (I * 0.4f)) addEv (44, KickI, 36, 0.45f);
-    for (int bt = 0; bt < 4; ++bt) if (chance (I * 0.2f)) addEv (bt * 12 + 8, SnareI, 38, 0.13f);
-    if (fill) { addEv (36, SnareI, 38, 0.5f); addEv (40, SnareI, 38, 0.6f); addEv (44, SnareI, 38, 0.75f); }
+    const Section& s = sec[cur];
+    const bool phraseEnd = (barIdx % 4) == 3;
 
-    // --- basso: walking a semiminime o boogie in ottavi shuffle
-    auto bassPat = [&] (const Chord& c, int startBeat, int nBeats)
+    if (genMask & GenDrums)
+    {
+        if (crashNext || (first && I > 0.4f)) crashIn (I);
+        const float hv = 0.36f + 0.25f * I;
+        for (int bt = 0; bt < 4; ++bt)
+        {
+            if (s.ride) { addEv (bt * 12, RideI, 51, 0.6f * (0.7f + 0.4f * I)); addEv (bt * 12 + 8, RideI, 51, 0.38f); }
+            else if (s.hatMode == 2 && I < 0.45f) addEv (bt * 12, HatC, 42, hv * (bt % 2 ? 1.1f : 0.9f));
+            else { addEv (bt * 12, HatC, 42, hv * (bt % 2 ? 1.1f : 0.95f)); addEv (bt * 12 + 8, HatC, 42, hv * 0.6f); }
+        }
+        if (! s.ride && I > 0.55f && barIdx % 2 == 1 && chance (0.5f)) addEv (44, HatO, 46, 0.35f);
+
+        const bool fill = (last || (phraseEnd && chance (0.3f + 0.3f * I))) && I > 0.3f;
+        const Inst back = s.crossStick ? SideStick : SnareI;
+        const int backNote = s.crossStick ? 37 : 38;
+        addEv (12, back, backNote, 0.45f + 0.4f * I);
+        if (! fill) addEv (36, back, backNote, 0.45f + 0.4f * I);
+        addEv (0, KickI, 36, 0.78f);
+        addEv (24, KickI, 36, 0.7f);
+        if (s.drumVar == 1 || chance (I * 0.45f)) addEv (20, KickI, 36, 0.5f);
+        if (s.drumVar == 2 && chance (0.6f)) addEv (44, KickI, 36, 0.45f);
+        for (int bt = 0; bt < 4; ++bt) if (chance (0.05f + 0.2f * I)) addEv (bt * 12 + 4, SnareI, 38, 0.11f);   // fantasma in terzina
+        if (fill) drumFill (last ? 24 : 36, I, chance (0.5f) ? 0 : 1);
+    }
+
+    // basso: walking, boogie, Chicago o due note per battuta, a seconda del giro
+    const Chord nx = chordAt (1, 0);
+    auto pattern = [&] (const Chord& c, int startBeat, int nBeats)
     {
         const int root = nearestNote (c.root, 36, 31, 42);
-        const int th = thirdOf (c.q), fi = fifthOf (c.q);
-        if (I < 0.45f)
+        const int th = thirdOf (c.q), fi = fifthOf (c.q), se = seventhOf (c.q) == 11 ? 10 : seventhOf (c.q);
+        switch (s.bassVar)
         {
-            int pat[4] = { 0, th, fi, 9 };
-            if (barIdx % 2 == 1) { pat[0] = 12; pat[1] = 9; pat[2] = fi; pat[3] = th; }
-            if (nBeats == 2) { pat[0] = 0; pat[1] = fi; }
-            for (int i = 0; i < nBeats; ++i)
-                addEv ((startBeat + i) * 12, BassI, root + pat[i], 0.75f, 11);
-        }
-        else
-        {
-            const int pat[8] = { 0, th, fi, 9, 10, 9, fi, th };
-            for (int i = 0; i < nBeats * 2; ++i)
-                addEv ((startBeat + i / 2) * 12 + (i % 2 ? 8 : 0), BassI, root + pat[i],
-                       i % 2 ? 0.6f : 0.8f, i % 2 ? 3 : 7);
+            case 1: // boogie in ottavi shuffle
+            {
+                const int up[8] = { 0, th, fi, 9, se, 9, fi, th };
+                for (int i = 0; i < nBeats * 2; ++i)
+                    addEv ((startBeat + i / 2) * 12 + (i % 2 ? 8 : 0), BassI, root + up[(i + startBeat * 2) % 8],
+                           i % 2 ? 0.58f : 0.8f, i % 2 ? 3 : 7);
+                break;
+            }
+            case 2: // Chicago: fondamentale ripetuta, quinta, sesta
+            {
+                const int q[4] = { 0, 0, fi, 9 };
+                for (int i = 0; i < nBeats; ++i)
+                {
+                    addEv ((startBeat + i) * 12, BassI, root + q[(i + startBeat) % 4], 0.8f, 7);
+                    if (chance (0.35f * I)) addEv ((startBeat + i) * 12 + 8, BassI, root + q[(i + startBeat) % 4], 0.45f, 3);
+                }
+                break;
+            }
+            case 3: // due note: fondamentale e quinta
+                addEv (startBeat * 12, BassI, root, 0.8f, nBeats * 12 - 2);
+                if (nBeats == 4) addEv (24, BassI, root + (chance (0.5f) ? fi : fi - 12), 0.7f, 20);
+                break;
+            default: break;
         }
     };
-    if (b.split) { bassPat (b.c[0], 0, 2); bassPat (b.c[1], 2, 2); }
-    else bassPat (b.c[0], 0, 4);
+    if (s.bassVar == 0) walkBar (b, nx, I, true);
+    else if (b.split) { pattern (b.c[0], 0, 2); pattern (b.c[1], 2, 2); }
+    else pattern (b.c[0], 0, 4);
 
-    // --- piano: colpi in levare
-    const Chord c0 = b.c[0], c1 = b.split ? b.c[1] : b.c[0];
-    const float kv = 0.35f + 0.3f * I;
-    if (I < 0.3f)
-    {
-        addChord (0, c0, kv, b.split ? 22 : 40);
-        if (b.split) addChord (24, c1, kv, 20);
-        return;
-    }
-    addChord (20, b.split ? c1 : c0, kv, 3);
-    addChord (44, c1, kv, 3);
-    if (I > 0.6f) { addChord (8, c0, kv * 0.9f, 3); if (chance (0.5f)) addChord (32, c1, kv * 0.9f, 3); }
+    if (playerPaused() && phraseEnd && chance (0.6f)) keysLick (b, 24, true);
+    else compKeys (b, I, Blues);
 }
 
+//------------------------------------------------------------------------------ FUNK
 void BandEngine::genFunkBar (const Bar& b, float I, bool first, bool last)
 {
     const Section& s = sec[cur];
     const Chord c0 = b.c[0], c1 = b.split ? b.c[1] : b.c[0];
-    const bool fill = last && I > 0.5f;
+    const bool second = (barIdx % 2) == 1;
+    const bool phraseEnd = (barIdx % 4) == 3;
+    const uint16_t kick = second ? s.kickMaskB : s.kickMask;
 
-    // --- batteria: sedicesimi dritti
-    if (first && I > 0.4f) addEv (0, CrashI, 49, 0.5f + 0.3f * I);
-    for (int i = 0; i < 16; ++i)
+    if (genMask & GenDrums)
     {
-        if (fill && i >= 12) break;
-        if (I < 0.55f && (i % 2)) continue;
-        const bool open = i == 14 && (barIdx % 2 == 1) && chance (0.5f);
-        const float v = (i % 4 == 0) ? 0.48f : (i % 2 == 0 ? 0.36f : 0.22f);
-        addEv (i * 3, open ? HatO : HatC, open ? 46 : 42, v);
+        if (crashNext || (first && I > 0.45f && ! s.breakdown)) crashIn (I);
+        const bool fill = ! s.breakdown && (last || (phraseEnd && chance (0.3f + 0.4f * I - 0.3f * playerBusy())));
+        const int fillStart = last && I > 0.55f ? 24 : 36;
+
+        // charleston: ottavi, sedicesimi o semiminime; aperture fisse per sezione
+        for (int i = 0; i < 16; ++i)
+        {
+            if (fill && i * 3 >= fillStart) break;
+            if (s.breakdown && (i % 4)) continue;
+            if (s.hatMode == 0 && (i % 2)) continue;
+            if (s.hatMode == 2 && (i % 4) && ! (s.openMask & (1u << i))) continue;
+            const bool open = (s.openMask & (1u << i)) && (second || chance (0.4f));
+            const float v = (i % 4 == 0) ? 0.5f : (i % 2 == 0 ? 0.36f : 0.24f);
+            addEv (i * 3, open ? HatO : HatC, open ? 46 : 42, v * (0.9f + 0.2f * I));
+        }
+        if (! s.breakdown)
+        {
+            const Inst back = s.crossStick ? SideStick : SnareI;
+            addEv (12, back, s.crossStick ? 37 : 38, 0.72f + 0.25f * I);
+            if (! (fill && fillStart <= 36)) addEv (36, back, s.crossStick ? 37 : 38, 0.72f + 0.25f * I);
+            for (int i = 0; i < 16; ++i)
+                if ((s.ghostMask & (1u << i)) && ! (fill && i * 3 >= fillStart) && chance (0.5f + 0.4f * I)) addEv (i * 3, SnareI, 38, 0.12f);
+        }
+        for (int i = 0; i < 16; ++i) if (kick & (1u << i)) { if (! (fill && i * 3 >= fillStart && i % 4)) addEv (i * 3, KickI, 36, 0.85f); }
+        if (fill) drumFill (fillStart, I, 2);
     }
-    addEv (12, SnareI, 38, 0.7f + 0.25f * I);
-    if (! fill) addEv (36, SnareI, 38, 0.7f + 0.25f * I);
-    static const int ghostPos[] = { 1, 3, 6, 7, 9, 11, 13, 15 };
-    for (int p : ghostPos)
-        if (! (fill && p >= 12) && chance (0.06f + 0.3f * I)) addEv (p * 3, SnareI, 38, 0.12f);
-    for (int i = 0; i < 16; ++i) if (s.kickMask & (1u << i)) addEv (i * 3, KickI, 36, 0.85f);
-    if (barIdx % 4 == 3 && chance (I * 0.5f)) addEv (45, KickI, 36, 0.6f);
-    if (fill) for (int i = 12; i < 16; ++i) addEv (i * 3, SnareI, 38, 0.35f + 0.12f * (float) (i - 12));
 
-    // --- basso: il riff della sezione
+    // basso: riff a due battute; a fine frase una piccola risalita o le ottave
+    const int8_t* riff = second ? s.riffB : s.riff;
+    const bool* ghost = second ? s.riffBGhost : s.riffGhost;
+    const bool bassFill = phraseEnd && chance (0.4f + 0.3f * I);
     for (int i = 0; i < 16; ++i)
     {
-        if (s.riff[i] == kRest) continue;
-        const bool onKick = (s.kickMask & (1u << i)) != 0;
-        if (I < 0.25f && ! onKick) continue;
+        if (riff[i] == -128) continue;
+        if (bassFill && i >= 13) break;
+        const bool onKick = (kick & (1u << i)) != 0;
+        if ((I < 0.25f || s.breakdown) && ! onKick) continue;
         const Chord& c = i >= 8 ? c1 : c0;
         const int root = nearestNote (c.root, 33, 28, 40);
-        const bool g = s.riffGhost[i];
-        addEv (i * 3, BassI, root + s.riff[i], g ? 0.35f : 0.8f, i == 0 ? 5 : (g ? 1 : 2));
+        const bool g = ghost[i];
+        addEv (i * 3, BassI, root + riff[i], g ? 0.35f : 0.8f, i == 0 ? 5 : (g ? 1 : 2));
     }
-    if (I > 0.7f && s.riff[10] == kRest && chance (0.4f))
-        addEv (30, BassI, nearestNote (c1.root, 33, 28, 40) + 12, 0.7f, 2);
-
-    // --- piano: stab corti
-    int count = 0;
-    for (int i = 0; i < 16; ++i)
+    if (bassFill)
     {
-        if (! (s.stabMask & (1u << i))) continue;
-        if (I < 0.3f && count >= 2) break;
-        addChord (i * 3, i >= 8 ? c1 : c0, 0.4f + 0.3f * I, 2, 58, 69);
-        ++count;
+        const Chord nx = chordAt (1, 0);
+        const int tgt = nearestNote (nx.root, 36, 30, 42);
+        if (chance (0.5f)) { addEv (39, BassI, tgt - 3, 0.7f, 2); addEv (42, BassI, tgt - 2, 0.72f, 2); addEv (45, BassI, tgt - 1, 0.78f, 2); }
+        else { const int r = nearestNote (c1.root, 33, 28, 40); addEv (39, BassI, r + 12, 0.75f, 1); addEv (42, BassI, r, 0.4f, 1); addEv (45, BassI, r + 12, 0.8f, 1); }
     }
+
+    // tastiere: stab del groove o, nelle sezioni vuote, un accordo lungo ogni due battute
+    if (s.breakdown)
+    {
+        if (! second) voiceChord (0, c0, 0.32f + 0.2f * I, 80, 55, 66, false);
+        return;
+    }
+    if (chance (0.5f))
+    {
+        const uint16_t stabs = second ? s.stabMaskB : s.stabMask;
+        int count = 0;
+        for (int i = 0; i < 16; ++i)
+        {
+            if (! (stabs & (1u << i))) continue;
+            if ((I < 0.3f && count >= 2) || chance (0.1f + 0.25f * playerBusy())) continue;
+            voiceChord (i * 3, i >= 8 ? c1 : c0, 0.4f + 0.3f * I, 2, 58, 69, false);
+            ++count;
+        }
+    }
+    else compKeys (b, I, Funk);
 }
 
 //==============================================================================
@@ -1045,7 +1449,9 @@ void BandEngine::fire (const Ev& e)
             float maxMs = 1.0f, velVar = 0.05f;
             switch (e.inst)
             {
-                case KickI: case SnareI: maxMs = 2.0f; velVar = 0.06f; break;
+                case KickI: case SnareI: case SideStick: maxMs = 2.0f; velVar = 0.06f; break;
+                case TomHi: case TomMid: case TomFloor: maxMs = 3.0f; velVar = 0.08f; break;
+                case BrushTap: case BrushSwirl: case RideBrush: case RideBellI: maxMs = 6.0f; velVar = 0.12f; break;
                 case HatC: case HatO: case HatFoot: case RideI: maxMs = 5.0f; velVar = 0.10f; break;
                 case BassI:  maxMs = 5.0f; velVar = 0.06f; break;
                 case KeysI:  maxMs = 12.0f; velVar = 0.08f; break;
@@ -1056,6 +1462,7 @@ void BandEngine::fire (const Ev& e)
             static const float slotGain[NumSlots] = { 1.0f, 0.85f, 1.0f, 0.3f };
             float gain = slotGain[slot];
             if (e.inst == HatFoot) v *= 0.7f;
+            if (e.inst == BrushTap || e.inst == BrushSwirl || e.inst == RideBrush) gain *= 2.5f;   // le spazzole sono registrate piano
             stamp = samplers[slot].noteOn (e.note, v, curSample + delay, gain);
         }
         else
@@ -1068,7 +1475,13 @@ void BandEngine::fire (const Ev& e)
                 case HatO:    hat.trigger (v, Hat::Open); break;
                 case HatFoot: hat.trigger (v * 0.6f, Hat::Foot); break;
                 case RideI:   ride.trigger (v); break;
-                case CrashI:  crash.trigger (v); break;
+                case CrashI: case Crash2I: crash.trigger (v); break;
+                case TomHi: case TomMid: case TomFloor: kick.trigger (v * 0.7f); break;
+                case RideBellI: ride.trigger (v); break;
+                case RideBrush: ride.trigger (v * 0.5f); break;
+                case SideStick: snare.trigger (v * 0.5f); break;
+                case BrushTap:  snare.trigger (v * 0.4f); break;
+                case BrushSwirl: hat.trigger (v * 0.3f, Hat::Open); break;
                 case BassI:   stamp = bass.noteOn (e.note, v); break;
                 case KeysI:   stamp = keys.noteOn (e.note, v); break;
                 default: break;
